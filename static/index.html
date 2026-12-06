@@ -74,6 +74,11 @@
   .check svg { display:none; } .done .check svg { display:block; }
   .who { width:24px; height:24px; border-radius:12px; background:var(--partner); color:var(--onpartner); font-size:11px; font-weight:600; display:flex; align-items:center; justify-content:center; flex:none; }
   .who.me { background:var(--primary); color:var(--onprimary); }
+  .edit { flex:none; width:44px; height:44px; border:0; background:none; color:var(--muted); cursor:pointer; border-radius:22px; display:flex; align-items:center; justify-content:center; }
+  .edit:hover { color:var(--ink); }
+  .price { font-size:13px; color:var(--muted); display:flex; flex-wrap:wrap; align-items:center; gap:6px; overflow-wrap:anywhere; }
+  .price b { font-weight:600; padding:1px 8px; border-radius:10px; background:var(--block); color:var(--onblock); }
+  .price b.high { background:#F4C9C2; color:#4A2420; }
   .del { flex:none; width:44px; height:44px; border:0; background:none; color:var(--muted); cursor:pointer; border-radius:22px; }
   .del:hover { color:var(--ink); }
   .empty { color:var(--muted); text-align:center; padding:32px 0; }
@@ -121,7 +126,7 @@
   .shop .toggle { min-height:68px; font-size:20px; gap:16px; }
   .shop .check { width:34px; height:34px; border-radius:17px; border-width:2.5px; }
   .shop .qty { font-size:17px; font-weight:600; color:inherit; }
-  .shop .del, .shop .who { display:none; }
+  .shop .del, .shop .edit, .shop .who { display:none; }
 
   /* history */
   .hist { display:flex; align-items:center; gap:12px; min-height:62px; border-bottom:1px solid var(--line); }
@@ -191,7 +196,7 @@
   <div class="screen" id="add" hidden>
     <div class="block" style="flex-direction:row;align-items:center;gap:4px;padding:16px 20px 20px 8px">
       <button class="back" type="button" data-back style="margin:0"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
-      <h1 data-i18n="addItem" style="font-size:28px;letter-spacing:-.6px"></h1>
+      <h1 id="add-title" style="font-size:28px;letter-spacing:-.6px"></h1>
     </div>
     <div class="view" style="padding-top:20px">
       <form id="add-form" autocomplete="off">
@@ -217,7 +222,7 @@
         <div class="err" id="add-err" role="alert"></div>
       </form>
     </div>
-    <div class="actions"><button class="btn ghost" type="submit" form="add-form" value="more" data-i18n="addMore"></button><button class="btn" type="submit" form="add-form" value="back" data-i18n="addBtn"></button></div>
+    <div class="actions"><button class="btn ghost" id="add-more" type="submit" form="add-form" value="more" data-i18n="addMore"></button><button class="btn" id="add-submit" type="submit" form="add-form" value="back"></button></div>
   </div>
 
   <!-- shop -->
@@ -265,7 +270,7 @@ const $ = id => document.getElementById(id);
 const CATS = ['produce','dairy','pantry','meat','frozen','household','bakery'];  // aisle order; '' = other, last
 const T = {
   nb: { welcome:'Velkommen 🛒', yourName:'Navnet ditt', code:'Husstandskode', join:'Bli med', title:'Vår liste',
-        addItem:'Legg til vare', addBtn:'Legg til', addMore:'Legg til og ny', clear:'Fjern avkryssede', logout:'Logg ut', del:'Slett',
+        addItem:'Legg til vare', pGood:'God pris', pHigh:'Høy pris', pTypical:n => `Vanligvis ${n} kr`, editItem:'Rediger vare', save:'Lagre', edit:'Rediger', gone:'Varen finnes ikke lenger', addBtn:'Legg til', addMore:'Legg til og ny', clear:'Fjern avkryssede', logout:'Logg ut', del:'Slett',
         empty:'Listen er tom. Legg til noe over.', start:'Start handletur', navList:'Liste', navOften:'Historikk', navLabel:'Hovedmeny',
         whatNeed:'Hva trenger dere?', count:'Antall', fewer:'Færre', more:'Flere', aisle:'Avdeling', note:'Notat', optional:'(valgfritt)',
         notePh:'Størrelse, produsent, alt andre bør vite', back:'Tilbake',
@@ -286,7 +291,7 @@ const T = {
           maroon:['Maroon','Dyp vinrød med fersken'], orken:['Ørken','Sand og solbrent leire'], gruvbox:['Gruvbox','Retro mørk med gult'], brunost:['Brunost','Varm karamell, som på brødskiva'], fjord:['Fjord','Kjølig blå med solgul'], midnatt:['Midnattssol','Lilla natt med gull'], synthwave:['Synthwave','Neon etter mørkets frembrudd'] },
         cat:{ produce:'Frukt og grønt', dairy:'Meieri', pantry:'Tørrvarer', meat:'Kjøtt og fisk', frozen:'Frysevarer', household:'Husholdning', bakery:'Bakeri', '':'Annet' } },
   en: { welcome:'Welcome 🛒', yourName:'Your name', code:'Household code', join:'Join', title:'Our list',
-        addItem:'Add an item', addBtn:'Add', addMore:'Add and new', clear:'Clear checked', logout:'Sign out', del:'Delete',
+        addItem:'Add an item', pGood:'Good price', pHigh:'High price', pTypical:n => `Usually ${n} kr`, editItem:'Edit item', save:'Save', edit:'Edit', gone:'That item no longer exists', addBtn:'Add', addMore:'Add and new', clear:'Clear checked', logout:'Sign out', del:'Delete',
         empty:'The list is empty. Add something above.', start:'Start shopping', navList:'List', navOften:'History', navLabel:'Main menu',
         whatNeed:'What do you need?', count:'Quantity', fewer:'Fewer', more:'More', aisle:'Aisle', note:'Note', optional:'(optional)',
         notePh:'Size, brand, anything others should know', back:'Back',
@@ -310,6 +315,7 @@ const T = {
 let lang = document.documentElement.lang === 'en' ? 'en' : 'nb';
 const t = k => T[lang][k];
 let me = '', items = [], history = [], others = [], addQty = 1, addCat = '', addUnit = 'stk', addKind = 'grocery', tags = [];
+let editFilled = false, prices = {}, pricesAt = 0;
 let histTab = 'often', recentKind = 'all', recentDays = 30, recent = [];
 let listKind = localStorage.getItem('sl_kind') === 'other' ? 'other' : 'grocery';
 
@@ -347,7 +353,7 @@ function setLang(l) {
     navLink('#history', 'history', t('navOften'), '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
     navLink('#look', 'look', t('look'), '<path d="M12 3a9 9 0 100 18c1.4 0 2-.9 2-1.8 0-1.2-1-1.4-1-2.4 0-.9.7-1.3 1.6-1.3H17a4 4 0 004-4c0-4.4-4-8.5-9-8.5z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>'));
   for (const n of document.querySelectorAll('[data-nav]')) n.setAttribute('aria-label', t('navLabel'));
-  renderKinds(); renderUnits(); renderChips(); renderTags(); renderPals(); renderHistSegs(); route();
+  renderKinds(); renderUnits(); renderChips(); renderTags(); renderPals(); renderHistSegs(); renderAddMode(); route();
 }
 function navLink(href, view, label, icon) {
   return h('a', { href, 'aria-current': current() === view ? 'page' : null }, svg(icon), label);
@@ -368,18 +374,19 @@ const TABS = { list: 0, history: 1, look: 2 };
 function current() {
   if (!me) return 'login';
   const v = location.hash.slice(1);
-  return ['add', 'shop', 'history', 'look'].includes(v) ? v : 'list';
+  return editId() != null ? 'add' : ['add', 'shop', 'history', 'look'].includes(v) ? v : 'list';
 }
-let prev = null, tripTimer = null;
+const editId = () => { const m = /^#edit-(\d+)$/.exec(location.hash); return m ? Number(m[1]) : null; };
+let prev = null, prevHash = '', tripTimer = null;
 function route() {
   const v = current();
   for (const id of VIEWS) $(id).hidden = id !== v;
   syncThemeColor();
-  if (v !== prev) {
+  if (v !== prev || (v === 'add' && location.hash !== prevHash)) {
     if (v === 'shop') startTrip(); else if (prev === 'shop') stopTrip();
-    if (v === 'add') { addKind = listKind; addQty = 1; addUnit = 'stk'; renderKinds(); renderUnits(); renderQty(); renderChips(); loadTags(); showKindFields(); $('add-err').textContent = ''; setTimeout(() => $('name').focus(), 0); }
+    if (v === 'add') initAdd();
     if (v === 'history') loadHistoryTab();
-    prev = v; window.scrollTo(0, 0);
+    prev = v; prevHash = location.hash; window.scrollTo(0, 0);
   }
   for (const n of document.querySelectorAll('[data-nav] a')) n.removeAttribute('aria-current');
   if (v in TABS) for (const n of document.querySelectorAll('[data-nav]')) n.children[TABS[v]]?.setAttribute('aria-current', 'page');
@@ -406,14 +413,24 @@ function sections(list, kind) {
 }
 // "1.5 kg" is stored with a dot; show a decimal comma in Norwegian
 const fmtQty = q => lang === 'nb' ? q.replace(/(\d)\.(\d)/g, '$1,$2') : q;
+// Latest nearby price for a grocery (looked up daily by the server), with a verdict against its usual price.
+const kr = n => num((Math.round(n * 100) / 100).toFixed(2).replace(/\.00$/, ''));
+function priceLine(it) {
+  const p = it.kind === 'grocery' && !it.done ? prices[it.name.trim().split(/\s+/).join(' ').toLowerCase()] : null;
+  if (!p) return null;
+  const badge = p.verdict === 'good' || p.verdict === 'high' ? h('b', { class: p.verdict }, t(p.verdict === 'good' ? 'pGood' : 'pHigh')) : null;
+  return h('span', { class:'price', title: p.typical ? t('pTypical')(kr(p.typical)) : null }, `${p.product} · ${p.store} ${kr(p.price)} kr`, badge);
+}
 function itemRow(it, shop) {
   const check = h('span', { class:'check' }, CHECK());
   const who = h('span', { class:'who' + (it.added_by === me ? ' me' : ''), 'aria-label': t('addedBy')(it.added_by), title: t('addedBy')(it.added_by) }, [...it.added_by][0]?.toUpperCase() ?? '');
   const tg = h('button', { class:'toggle', 'aria-pressed': it.done, onclick: async () => { await api('items/' + it.id, 'PATCH', { done: !it.done }); refresh(); } },
-    check, h('span', { class:'txt' }, h('span', { class:'nm' }, it.name), it.note ? h('span', { class:'note' }, it.note) : null),
+    check, h('span', { class:'txt' }, h('span', { class:'nm' }, it.name), it.note ? h('span', { class:'note' }, it.note) : null, priceLine(it)),
     it.qty ? h('span', { class:'qty' }, fmtQty(it.qty)) : null, who);
   const del = h('button', { class:'del', 'aria-label': t('del') + ' ' + it.name, onclick: async () => { await api('items/' + it.id, 'DELETE'); refresh(); } }, '✕');
-  return h('div', { class:'row-item' + (it.done ? ' done' : '') }, tg, del);
+  const ed = h('button', { class:'edit', 'aria-label': t('edit') + ' ' + it.name, onclick: () => { location.hash = 'edit-' + it.id; } },
+    svg('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>', 18, 2));
+  return h('div', { class:'row-item' + (it.done ? ' done' : '') }, tg, ed, del);
 }
 function progress() {
   const kind = current() === 'shop' ? 'grocery' : listKind, list = itemsOf(kind);
@@ -496,6 +513,32 @@ function renderRecent() {
     }))));
 }
 async function loadHistory() { const r = await api('history'); if (r.ok) { history = await r.json(); if (current() === 'history') renderHistory(); } }
+
+/* ---------- add / edit screen ---------- */
+function renderAddMode() {
+  const editing = editId() != null;
+  $('add-title').textContent = t(editing ? 'editItem' : 'addItem');
+  $('add-submit').textContent = t(editing ? 'save' : 'addBtn');
+  $('add-more').hidden = editing;
+  $('add-form').querySelector('[data-kinds]').hidden = editing;
+}
+function initAdd() {
+  addKind = listKind; addQty = 1; addUnit = 'stk'; addCat = ''; editFilled = false;
+  $('name').value = $('note').value = $('tag').value = '';
+  $('add-err').textContent = '';
+  renderAddMode(); renderKinds(); renderUnits(); renderQty(); renderChips(); renderTags(); loadTags(); showKindFields();
+  if (editId() != null) fillEdit(); else setTimeout(() => $('name').focus(), 0);
+}
+// Fill the form from the item being edited (items may still be loading on a direct visit, then refresh() calls this again).
+function fillEdit() {
+  const it = items.find(i => i.id === editId());
+  if (!it || editFilled) return;
+  editFilled = true;
+  addKind = it.kind; addCat = it.category; $('name').value = it.name; $('note').value = it.note; $('tag').value = it.tags.join(', ');
+  const m = /^(\d+(?:\.\d+)?)\s*(kg|L|stk)?$/.exec(it.qty.trim());
+  addQty = m ? Number(m[1]) : 1; addUnit = m?.[2] ?? 'stk';
+  showKindFields(); renderUnits(); renderQty(); renderChips(); renderTags();
+}
 
 /* ---------- add screen ---------- */
 function renderChips() {
@@ -580,9 +623,11 @@ $('add-form').onsubmit = async e => {
   const q = readQty();
   if (q == null) { $('add-err').style.color = ''; $('add-err').textContent = t('badQty'); $('qty').focus(); return; }
   addQty = q;
-  const name = $('name').value.trim();
-  const r = await api('items', 'POST', { name, qty: qtyString(), kind: addKind, category: addKind === 'grocery' ? addCat : '', tag: addKind === 'other' ? $('tag').value : '', note: $('note').value });
-  if (!r.ok) { $('add-err').style.color = ''; $('add-err').textContent = r.status === 409 ? t('dup') : r.status === 400 ? t('badName') : t('addFail'); return; }
+  const name = $('name').value.trim(), id = editId();
+  const body = { name, qty: qtyString(), kind: addKind, category: addKind === 'grocery' ? addCat : '', tag: addKind === 'other' ? $('tag').value : '', note: $('note').value };
+  const r = id != null ? await api('items/' + id, 'PUT', body) : await api('items', 'POST', body);
+  if (!r.ok) { $('add-err').style.color = ''; $('add-err').textContent = r.status === 409 ? t('dup') : r.status === 400 ? t('badName') : r.status === 404 ? t('gone') : t('addFail'); return; }
+  if (id != null) { await refresh(); goBack(); return; }
   $('name').value = $('note').value = ''; $('sugg').hidden = true; addQty = 1; addUnit = 'stk'; addCat = ''; renderChips(); renderUnits(); renderQty(); loadTags();
   listKind = addKind; localStorage.setItem('sl_kind', listKind);
   await refresh();
@@ -616,7 +661,12 @@ function stopTrip() { clearInterval(tripTimer); others = []; api('trip', 'DELETE
 $('finish').onclick = async () => { await api('items/clear-done?kind=grocery', 'POST'); await refresh(); goBack(); };
 
 /* ---------- session ---------- */
-async function refresh() { loadSettings(); const r = await api('items'); if (r.ok) { items = await r.json(); render(); } }
+async function loadPrices() {
+  if (Date.now() - pricesAt < 60000) return;
+  pricesAt = Date.now();
+  const r = await api('prices'); if (r.ok) { prices = (await r.json()).items; render(); }
+}
+async function refresh() { loadPrices(); loadSettings(); const r = await api('items'); if (r.ok) { items = await r.json(); if (current() === 'add' && editId() != null) fillEdit(); render(); } }
 $('login-form').onsubmit = async e => {
   e.preventDefault();
   const r = await api('login', 'POST', { name: $('login-name').value, code: $('login-code').value });

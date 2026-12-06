@@ -25,6 +25,10 @@ spec:
             - { name: COOKIE_SECURE, value: "1" }
             - name: HOUSEHOLD_CODE
               valueFrom: { secretKeyRef: { name: shopping-list, key: household-code } }
+            # Optional: enables the daily price lookup (Kassalapp). Without it the feature is simply off.
+            #   kubectl -n shopping patch secret shopping-list -p '{"stringData":{"kassal-api-key":"..."}}'
+            - name: KASSAL_API_KEY
+              valueFrom: { secretKeyRef: { name: shopping-list, key: kassal-api-key, optional: true } }
           volumeMounts: [{ name: data, mountPath: /data }]
           readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
           livenessProbe: { httpGet: { path: /healthz, port: 8080 } }

@@ -1,3 +1,5 @@
+mod prices;
+
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, Query, State},
@@ -9,6 +11,7 @@ use rand::RngCore;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -41,6 +44,9 @@ struct Inner {
     failures: Mutex<Vec<Instant>>,
     /// Who is out shopping right now (name -> last heartbeat).
     trip: Mutex<HashMap<String, Instant>>,
+    /// Daily price lookup; `None` when no `KASSAL_API_KEY` is set.
+    prices: Option<prices::Config>,
+    refreshing: AtomicBool,
 }
 type App = Arc<Inner>;
 
@@ -56,6 +62,7 @@ fn internal<E: std::fmt::Display>(e: E) -> StatusCode {
 
 fn init_db(path: &str) -> Connection {
     let db = Connection::open(path).expect("open db");
+    prices::init(&db);
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS sessions(
@@ -253,7 +260,16 @@ fn default_kind() -> String {
     "grocery".into()
 }
 
-async fn add(User(who): User, State(app): State<App>, Json(n): Json<NewItem>) -> StatusCode {
+/// Validated, normalised item fields shared by add and edit.
+struct Fields {
+    name: String,
+    qty: String,
+    note: String,
+    category: String,
+    tags: Vec<String>,
+}
+
+fn validate(n: &NewItem) -> Option<Fields> {
     let (name, qty, note) = (n.name.trim(), n.qty.trim(), n.note.trim());
     let tags = parse_tags(&n.tag);
     if name.is_empty()
@@ -265,37 +281,78 @@ async fn add(User(who): User, State(app): State<App>, Json(n): Json<NewItem>) ->
         || !KINDS.contains(&n.kind.as_str())
         || !CATEGORIES.contains(&n.category.as_str())
     {
-        return StatusCode::BAD_REQUEST;
+        return None;
     }
     // Groceries are sorted by aisle, everything else by free-form tag (a store, "gifts", ...).
-    let (category, tags) = if n.kind == "grocery" { (n.category.as_str(), vec![]) } else { ("", tags) };
-    let db = db(&app);
+    let (category, tags) = if n.kind == "grocery" { (n.category.clone(), vec![]) } else { (String::new(), tags) };
+    Some(Fields { name: name.into(), qty: qty.into(), note: note.into(), category, tags })
+}
+
+/// True when another unchecked item of the same kind already has this name (`except` = the item being edited).
+fn is_duplicate(db: &Connection, kind: &str, name: &str, except: i64) -> rusqlite::Result<bool> {
     let k = key(name);
-    let dup = db
-        .prepare("SELECT name FROM items WHERE done=0 AND kind=?1")
-        .and_then(|mut st| st.query_map([&n.kind], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>());
-    match dup {
-        Ok(names) if names.iter().any(|x| key(x) == k) => return StatusCode::CONFLICT,
-        Ok(_) => {}
+    let names = db
+        .prepare("SELECT name FROM items WHERE done=0 AND kind=?1 AND id<>?2")?
+        .query_map(params![kind, except], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|x| key(x) == k))
+}
+
+fn remember_tags(db: &Connection, tags: &[String]) -> rusqlite::Result<()> {
+    for tag in tags {
+        db.execute(
+            "INSERT INTO tags(name_key,name) VALUES(?1,?2)
+             ON CONFLICT(name_key) DO UPDATE SET name=excluded.name, used_at=unixepoch(), uses=uses+1",
+            params![key(tag), tag],
+        )?;
+    }
+    Ok(())
+}
+
+async fn add(User(who): User, State(app): State<App>, Json(n): Json<NewItem>) -> StatusCode {
+    let Some(f) = validate(&n) else { return StatusCode::BAD_REQUEST };
+    let db = db(&app);
+    match is_duplicate(&db, &n.kind, &f.name, 0) {
+        Ok(true) => return StatusCode::CONFLICT,
+        Ok(false) => {}
         Err(e) => return internal(e),
     }
     let res = db
         .execute(
             "INSERT INTO items(name,added_by,qty,category,note,kind,tag) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![name, who, qty, category, note, n.kind, tags.join(",")],
+            params![f.name, who, f.qty, f.category, f.note, n.kind, f.tags.join(",")],
         )
-        .and_then(|_| {
-            for tag in &tags {
-                db.execute(
-                    "INSERT INTO tags(name_key,name) VALUES(?1,?2)
-                     ON CONFLICT(name_key) DO UPDATE SET name=excluded.name, used_at=unixepoch(), uses=uses+1",
-                    params![key(tag), tag],
-                )?;
-            }
-            Ok(())
-        });
+        .and_then(|_| remember_tags(&db, &f.tags));
     match res {
         Ok(_) => StatusCode::CREATED,
+        Err(e) => internal(e),
+    }
+}
+
+/// Edit an item in place. Keeps who added it and whether it is checked off.
+async fn edit(_: User, State(app): State<App>, Path(id): Path<i64>, Json(n): Json<NewItem>) -> StatusCode {
+    let Some(f) = validate(&n) else { return StatusCode::BAD_REQUEST };
+    let db = db(&app);
+    let done = match db.query_row("SELECT done FROM items WHERE id=?1", [id], |r| r.get::<_, bool>(0)) {
+        Ok(d) => d,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return StatusCode::NOT_FOUND,
+        Err(e) => return internal(e),
+    };
+    if !done {
+        match is_duplicate(&db, &n.kind, &f.name, id) {
+            Ok(true) => return StatusCode::CONFLICT,
+            Ok(false) => {}
+            Err(e) => return internal(e),
+        }
+    }
+    let res = db
+        .execute(
+            "UPDATE items SET name=?1,qty=?2,category=?3,note=?4,kind=?5,tag=?6 WHERE id=?7",
+            params![f.name, f.qty, f.category, f.note, n.kind, f.tags.join(","), id],
+        )
+        .and_then(|_| remember_tags(&db, &f.tags));
+    match res {
+        Ok(_) => StatusCode::NO_CONTENT,
         Err(e) => internal(e),
     }
 }
@@ -534,6 +591,23 @@ async fn suggest(_: User, State(app): State<App>, Query(q): Query<SuggestQuery>)
     Ok(Json(found.into_iter().take(5).map(|p| Suggestion { name: p.name, category: p.category }).collect()))
 }
 
+/// Latest looked-up prices per item name key, with a good/normal/high verdict where there is enough history.
+async fn get_prices(_: User, State(app): State<App>) -> Result<Json<prices::Prices>, StatusCode> {
+    prices::load(&db(&app), app.prices.is_some()).map(Json).map_err(internal)
+}
+
+/// Start a lookup now instead of waiting for the daily one.
+async fn refresh_prices(_: User, State(app): State<App>) -> StatusCode {
+    if app.prices.is_none() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if app.refreshing.load(std::sync::atomic::Ordering::SeqCst) {
+        return StatusCode::CONFLICT;
+    }
+    tokio::spawn(async move { prices::run_guarded(&app).await });
+    StatusCode::ACCEPTED
+}
+
 /// Heartbeat while someone is shopping; returns the *other* people currently shopping.
 async fn trip_ping(User(who): User, State(app): State<App>) -> Json<Vec<String>> {
     let mut m = app.trip.lock().unwrap_or_else(|e| e.into_inner());
@@ -617,7 +691,14 @@ async fn main() {
         secure_cookie,
         failures: Mutex::new(Vec::new()),
         trip: Mutex::new(HashMap::new()),
+        prices: prices::Config::from_env(),
+        refreshing: AtomicBool::new(false),
     });
+    if app.prices.is_some() {
+        tokio::spawn(prices::daily(app.clone()));
+    } else {
+        println!("KASSAL_API_KEY not set: price lookup is off");
+    }
 
     let router = router(app);
     serve(router, &addr).await;
@@ -631,13 +712,15 @@ fn router(app: App) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/items", get(list).post(add))
-        .route("/api/items/{id}", patch(set_done).delete(remove))
+        .route("/api/items/{id}", patch(set_done).put(edit).delete(remove))
         .route("/api/items/clear-done", post(clear_done))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tags", get(list_tags))
         .route("/api/history", get(history))
         .route("/api/purchases", get(recent))
         .route("/api/suggest", get(suggest))
+        .route("/api/prices", get(get_prices))
+        .route("/api/prices/refresh", post(refresh_prices))
         .route("/api/trip", post(trip_ping).delete(trip_end))
         .with_state(app)
 }
@@ -668,6 +751,8 @@ mod tests {
             secure_cookie: false,
             failures: Mutex::new(Vec::new()),
             trip: Mutex::new(HashMap::new()),
+            prices: None,
+            refreshing: AtomicBool::new(false),
         }))
     }
 
@@ -727,6 +812,42 @@ mod tests {
         assert_eq!(items[0]["qty"], "2");
         assert_eq!(items[0]["added_by"], "Jonas");
         assert_eq!(call(&app, "PATCH", "/api/items/999", Some(&c), Some(r#"{"done":true}"#)).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn items_can_be_edited() {
+        let app = test_app();
+        let c = login_as(&app, "Jonas").await;
+        let k = login_as(&app, "Kari").await;
+        let post = |b: &'static str| call(&app, "POST", "/api/items", Some(&c), Some(b));
+        assert_eq!(post(r#"{"name":"Melk","qty":"1","category":"dairy"}"#).await.0, StatusCode::CREATED);
+        assert_eq!(post(r#"{"name":"Brod"}"#).await.0, StatusCode::CREATED);
+        assert_eq!(post(r#"{"name":"Gave","kind":"other","tag":"Gaver"}"#).await.0, StatusCode::CREATED);
+        let get = || async { serde_json::from_str::<serde_json::Value>(&call(&app, "GET", "/api/items", Some(&c), None).await.2).unwrap() };
+        let find = |v: &serde_json::Value, n: &str| v.as_array().unwrap().iter().find(|i| i["name"] == n).unwrap().clone();
+        let id = find(&get().await, "Melk")["id"].as_i64().unwrap();
+        // Kari edits Jonas's item: fields change, the original adder is kept.
+        let body = r#"{"name":"Havremelk","qty":"2","category":"pantry","note":"Oatly"}"#;
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), Some(&k), Some(body)).await.0, StatusCode::NO_CONTENT);
+        let it = find(&get().await, "Havremelk");
+        assert_eq!((it["qty"].as_str(), it["category"].as_str(), it["note"].as_str(), it["added_by"].as_str()), (Some("2"), Some("pantry"), Some("Oatly"), Some("Jonas")));
+        // Saving without a rename is not a duplicate of itself; renaming onto another item is.
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), Some(&c), Some(body)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), Some(&c), Some(r#"{"name":" brod "}"#)).await.0, StatusCode::CONFLICT);
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), Some(&c), Some(r#"{"name":"  "}"#)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", "/api/items/999", Some(&c), Some(body)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), None, Some(body)).await.0, StatusCode::UNAUTHORIZED);
+        // Tags are editable on "other" items and feed the suggestions; aisle is dropped for them.
+        let gid = find(&get().await, "Gave")["id"].as_i64().unwrap();
+        let body = r#"{"name":"Gave","kind":"other","tag":"Jul, Gaver","category":"dairy"}"#;
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{gid}"), Some(&c), Some(body)).await.0, StatusCode::NO_CONTENT);
+        let g = find(&get().await, "Gave");
+        assert_eq!(g["tags"], serde_json::json!(["Jul", "Gaver"]));
+        assert_eq!(g["category"], "");
+        // A checked-off item can still be corrected.
+        call(&app, "PATCH", &format!("/api/items/{id}"), Some(&c), Some(r#"{"done":true}"#)).await;
+        assert_eq!(call(&app, "PUT", &format!("/api/items/{id}"), Some(&c), Some(r#"{"name":"Soyamelk"}"#)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(find(&get().await, "Soyamelk")["done"], true);
     }
 
     #[tokio::test]
@@ -832,6 +953,15 @@ mod tests {
         assert_eq!(p.as_array().unwrap().len(), 1);
         assert_eq!(p[0]["name"], "Melk");
         assert_eq!(call(&app, "GET", "/api/purchases", None, None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn prices_endpoints_without_a_key() {
+        let app = test_app();
+        assert_eq!(call(&app, "GET", "/api/prices", None, None).await.0, StatusCode::UNAUTHORIZED);
+        let c = login_as(&app, "J").await;
+        assert_eq!(call(&app, "GET", "/api/prices", Some(&c), None).await.2, r#"{"enabled":false,"updated_at":null,"items":{}}"#);
+        assert_eq!(call(&app, "POST", "/api/prices/refresh", Some(&c), None).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
