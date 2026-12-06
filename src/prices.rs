@@ -256,8 +256,8 @@ async fn nearby_chains(client: &reqwest::Client, cfg: &Config) -> Result<HashSet
     Ok(chains)
 }
 
-/// Look up every wanted item once and store the result. Returns how many items got a price.
-pub async fn refresh(app: &App) -> Result<usize, String> {
+/// Look up every wanted item once and store the result. Returns how many items were looked up and the names that got no price.
+pub async fn refresh(app: &App) -> Result<(usize, Vec<String>), String> {
     let cfg = app.prices.as_ref().ok_or("price lookup is not configured")?;
     let names = wanted(&db(app)).map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("shopping-list-homelab").build().map_err(|e| e.to_string())?;
@@ -265,7 +265,7 @@ pub async fn refresh(app: &App) -> Result<usize, String> {
     if chains.is_empty() {
         return Err("no store chains found near the configured location".into());
     }
-    let mut found = 0;
+    let mut unmatched = Vec::new();
     for name in &names {
         tokio::time::sleep(CALL_GAP).await;
         let q = [("search", name.clone()), ("size", "50".into()), ("sort", "price_asc".into())];
@@ -292,15 +292,17 @@ pub async fn refresh(app: &App) -> Result<usize, String> {
                        price=excluded.price, unit_price=excluded.unit_price, median=excluded.median, verdict=excluded.verdict, updated_at=excluded.updated_at",
                     params![k, name, p.product, p.store, p.price, p.unit_price, median, v],
                 );
-                found += 1;
             }
             None => {
+                // Distinguish "API returned nothing" from "returned products, none usable" when debugging.
+                let n = resp.get("data").and_then(Value::as_array).map_or(0, Vec::len);
+                unmatched.push(format!("{name} ({n} results)"));
                 // Nothing sold nearby matches any more: drop the stale price.
                 let _ = db.execute("DELETE FROM prices WHERE name_key=?1", [k]);
             }
         }
     }
-    Ok(found)
+    Ok((names.len(), unmatched))
 }
 
 /// Run `refresh` unless one is already running. Returns false when it was already running.
@@ -309,7 +311,12 @@ pub async fn run_guarded(app: &App) -> bool {
         return false;
     }
     match refresh(app).await {
-        Ok(n) => println!("prices: updated {n} items"),
+        Ok((looked_up, unmatched)) => {
+            println!("prices: updated {} of {looked_up} items", looked_up - unmatched.len());
+            if !unmatched.is_empty() {
+                println!("prices: no price for: {}", unmatched.join("; "));
+            }
+        }
         Err(e) => eprintln!("prices: {e}"),
     }
     set_setting(&db(app), "price_last_run", &now().to_string());
