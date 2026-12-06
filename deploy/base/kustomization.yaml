@@ -8,4 +8,4 @@ resources:
 images:
   - name: shopping-list
     newName: ghcr.io/matsrivel/shopping_list
-    newTag: b2596b26c46d4a59182c4960064c3aaf6dd22f4a
+    newTag: d23fb6ebb1323074ef7071010234909f69dba791
